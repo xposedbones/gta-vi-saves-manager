@@ -1,7 +1,7 @@
 # GTA VI Save Manager
 
-A tiny, fast Windows save manager written in Rust (egui). Keep a shared
-co-op save *and* a personal sandbox save, and switch between them in one click.
+A tiny, fast Windows save manager written in Rust (egui). Manage multiple
+saves for the game: export, name and organise them, and swap between them in one click.
 
 Runner/launcher agnostic: on first launch you choose the folder where your
 game stores its saves, and the app works from there.
