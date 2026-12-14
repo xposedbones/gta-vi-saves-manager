@@ -1,0 +1,22 @@
+[package]
+name = "gta-vi-saves-manager"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight save manager for GTA VI on Windows"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+blake3 = "1.8.9"
+chrono = "0.4.46"
+eframe = "0.38.0"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

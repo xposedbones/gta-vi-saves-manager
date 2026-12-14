@@ -1,0 +1,19 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: Rename-Item target/release/gta-vi-saves-manager.exe gta-vi-saves-manager-windows-x64.exe
+        shell: pwsh
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/gta-vi-saves-manager-windows-x64.exe
+          generate_release_notes: true
