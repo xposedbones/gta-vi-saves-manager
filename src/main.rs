@@ -257,7 +257,7 @@ impl App {
                     .color(MUTED),
             );
             ui.add_space(18.0);
-            if ui.add(primary("📁  Choose save folder")).clicked() {
+            if ui.add(primary("Choose save folder")).clicked() {
                 self.pick_source();
             }
         });
@@ -277,7 +277,7 @@ impl App {
                 if ui
                     .add_enabled(
                         self.store.is_ok() && self.live_hash.is_some(),
-                        primary("＋  Export current save"),
+                        primary("+  Export current save"),
                     )
                     .clicked()
                 {
@@ -392,7 +392,7 @@ impl App {
             });
         }
         ui.horizontal(|ui| {
-            add = ui.small_button("＋ Add folder").clicked();
+            add = ui.small_button("+ Add folder").clicked();
             sync = ui
                 .add_enabled(sources.len() > 1, egui::Button::new("⇄ Sync now").small())
                 .on_hover_text("Copy the most recent save to every folder")
@@ -488,7 +488,7 @@ impl App {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
-                                            .add(egui::Button::new(RichText::new("🗑").color(BAD)))
+                                            .add(egui::Button::new(RichText::new("✕").color(BAD)))
                                             .on_hover_text("Delete")
                                             .clicked()
                                         {

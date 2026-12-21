@@ -6,6 +6,10 @@ saves for the game: export, name and organise them, and swap between them in one
 Runner/launcher agnostic: on first launch you choose the folder where your
 game stores its saves, and the app works from there.
 
+![GTA VI Save Manager with three save folders and a starred primary](docs/screenshot.png)
+
+*Screenshot uses dummy data.*
+
 ## Features
 
 - **Export** the current game save under any name into a local library.
@@ -31,6 +35,9 @@ game stores its saves, and the app works from there.
 
 A source folder is required on first launch. Add more with **＋ Add folder** and
 stop managing one with **✕** (its files are left untouched).
+Click the **☆** next to a folder to make it the **primary** (★): its save then always
+overrides the other folders when syncing, even if another folder has newer files.
+Without a primary, the folder with the newest save wins.
 
 ## Build
 
