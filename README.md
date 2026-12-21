@@ -16,6 +16,10 @@ game stores its saves, and the app works from there.
   active slot (or to an automatic backup slot if the current save is untracked).
 - **Sync on launch**: the app hashes (BLAKE3) the live save and the active slot.
   If they differ (e.g. you played while the app was closed), the slot is updated automatically.
+- **Multiple save folders**: add one folder per launcher. The folder with the most
+  recent save is copied to all the others on launch, or any time via **Sync now**.
+  Swap / New save write to every folder. If a folder holds progress that isn't in
+  your library, it is backed up to an automatic slot before being overwritten.
 - Single ~8 MB executable, no installer, no runtime.
 
 ## Where things are stored
@@ -23,10 +27,10 @@ game stores its saves, and the app works from there.
 | What | Location |
 | --- | --- |
 | Library & state | `%APPDATA%\GtaSaveManager\` |
-| Live game saves | The folder you pick on first launch |
+| Live game saves | The folder(s) you pick (one per launcher) |
 
-The source folder is required on first launch and can be changed any time with the
-**Change** button next to the source path (this also stops tracking the previous save).
+A source folder is required on first launch. Add more with **＋ Add folder** and
+stop managing one with **✕** (its files are left untouched).
 
 ## Build
 

@@ -24,6 +24,7 @@ enum Modal {
     Export(String),
     NewSave(String),
     Duplicate(String, String),
+    Rename(String, String),
     ConfirmLoad(String),
     ConfirmDelete(String),
 }
@@ -33,6 +34,7 @@ struct App {
     slots: Vec<Slot>,
     active: Option<String>,
     live_hash: Option<String>,
+    sources_differ: bool,
     toast: Option<(String, Color32, std::time::Instant)>,
     modal: Modal,
     modal_err: Option<String>,
@@ -47,10 +49,18 @@ impl App {
             slots: vec![],
             active: None,
             live_hash: None,
+            sources_differ: false,
             toast: None,
             modal: Modal::None,
             modal_err: None,
         };
+        if let Ok(s) = &app.store {
+            match s.sync_sources() {
+                Ok(0) => {}
+                Ok(n) => app.say(format!("Synced {n} other save folder(s)"), WARN),
+                Err(e) => app.say(e, BAD),
+            }
+        }
         if let Ok(s) = &app.store {
             match s.sync_on_launch() {
                 Ok(SyncOutcome::Synced(n)) => app.say(
@@ -77,6 +87,7 @@ impl App {
             self.slots = s.list();
             self.active = s.active();
             self.live_hash = s.live_hash().ok().flatten();
+            self.sources_differ = s.sources_differ();
         }
     }
 
@@ -177,7 +188,7 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::same(24)),
             )
             .show(ui, |ui| {
-                if matches!(&self.store, Ok(s) if s.live_dir.is_none()) {
+                if matches!(&self.store, Ok(s) if s.sources.is_empty()) {
                     self.welcome(ui);
                     return;
                 }
@@ -186,23 +197,45 @@ impl eframe::App for App {
                 self.slot_list(ui);
             });
         self.modals(&ctx);
+        self.toast_overlay(&ctx);
     }
 }
 
 impl App {
     fn pick_source(&mut self) {
-        let start = self.store.as_ref().ok().and_then(|s| s.live_dir.clone());
-        let mut dlg = rfd::FileDialog::new().set_title("Select your game's save folder");
+        let start = self
+            .store
+            .as_ref()
+            .ok()
+            .and_then(|s| s.sources.last().cloned());
+        let mut dlg = rfd::FileDialog::new().set_title("Select a save folder");
         if let Some(d) = start {
             dlg = dlg.set_directory(d);
         }
         let Some(dir) = dlg.pick_folder() else { return };
         let r = match &mut self.store {
-            Ok(s) => s.set_live_dir(dir),
+            Ok(s) => s.add_source(dir),
             Err(e) => Err(e.clone()),
         };
         match r {
-            Ok(()) => self.say("Save folder set", GOOD),
+            Ok(()) => {
+                self.say("Save folder added", GOOD);
+                self.sync_now(true);
+            }
+            Err(e) => self.say(e, BAD),
+        }
+        self.refresh();
+    }
+
+    fn sync_now(&mut self, quiet: bool) {
+        let r = match &self.store {
+            Ok(s) => s.sync_sources(),
+            Err(e) => Err(e.clone()),
+        };
+        match r {
+            Ok(0) if !quiet => self.say("All save folders already match", GOOD),
+            Ok(0) => {}
+            Ok(n) => self.say(format!("Synced {n} save folder(s)"), GOOD),
             Err(e) => self.say(e, BAD),
         }
         self.refresh();
@@ -219,13 +252,13 @@ impl App {
             );
             ui.add_space(8.0);
             ui.label(RichText::new("Pick the folder where your game stores its saves.").size(15.0));
-            ui.label(RichText::new("Works with any runner or launcher.").color(MUTED));
+            ui.label(
+                RichText::new("Works with any runner or launcher. You can add more folders later.")
+                    .color(MUTED),
+            );
             ui.add_space(18.0);
             if ui.add(primary("📁  Choose save folder")).clicked() {
                 self.pick_source();
-            }
-            if let Some((m, c, _)) = &self.toast {
-                ui.label(RichText::new(m).color(*c));
             }
         });
     }
@@ -298,26 +331,102 @@ impl App {
                     ui.label(RichText::new(txt).color(col).strong());
                 });
             });
-        if let Ok(Store {
-            live_dir: Some(d), ..
-        }) = &self.store
-        {
-            let d = d.display().to_string();
-            let mut change = false;
+        self.sources_section(ui);
+    }
+
+    fn sources_section(&mut self, ui: &mut egui::Ui) {
+        let Ok(store) = &self.store else { return };
+        let sources: Vec<(String, bool)> = store
+            .sources
+            .iter()
+            .map(|d| (d.display().to_string(), store.primary.as_ref() == Some(d)))
+            .collect();
+        let (mut add, mut sync, mut remove) = (false, false, None::<usize>);
+        let mut star = None::<usize>;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("SAVE FOLDERS")
+                    .size(12.0)
+                    .color(MUTED)
+                    .strong(),
+            );
+            if self.sources_differ {
+                pill(ui, "OUT OF SYNC", WARN);
+            }
+        });
+        for (i, (d, primary)) in sources.iter().enumerate() {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("Source: {d}"))
-                        .size(12.0)
-                        .color(MUTED),
-                );
-                change = ui.small_button("Change").clicked();
+                let (icon, col, tip) = if *primary {
+                    (
+                        "★",
+                        WARN,
+                        "Primary: its save overrides the other folders. Click to unstar",
+                    )
+                } else {
+                    (
+                        "☆",
+                        MUTED,
+                        "Make primary: its save will override the other folders",
+                    )
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(icon).color(col))
+                            .small()
+                            .frame(false),
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    star = Some(i);
+                }
+                ui.label(RichText::new(d).size(12.0).color(MUTED));
+                if sources.len() > 1
+                    && ui
+                        .small_button("✕")
+                        .on_hover_text("Stop managing this folder (files are kept)")
+                        .clicked()
+                {
+                    remove = Some(i);
+                }
             });
-            if change {
-                self.pick_source();
+        }
+        ui.horizontal(|ui| {
+            add = ui.small_button("＋ Add folder").clicked();
+            sync = ui
+                .add_enabled(sources.len() > 1, egui::Button::new("⇄ Sync now").small())
+                .on_hover_text("Copy the most recent save to every folder")
+                .clicked();
+        });
+        if add {
+            self.pick_source();
+        }
+        if sync {
+            self.sync_now(false);
+        }
+        if let Some(i) = star {
+            let r = match &mut self.store {
+                Ok(s) => s.toggle_primary(i),
+                Err(e) => Err(e.clone()),
+            };
+            match r {
+                Ok(()) => {
+                    self.say("Primary folder updated — press Sync now to apply", GOOD);
+                    self.refresh();
+                }
+                Err(e) => self.say(e, BAD),
             }
         }
-        if let Some((m, c, _)) = &self.toast {
-            ui.label(RichText::new(m).color(*c).size(13.0));
+        if let Some(i) = remove {
+            let r = match &mut self.store {
+                Ok(s) => s.remove_source(i),
+                Err(e) => Err(e.clone()),
+            };
+            match r {
+                Ok(()) => self.say("Folder removed", GOOD),
+                Err(e) => self.say(e, BAD),
+            }
+            self.refresh();
         }
     }
 
@@ -396,6 +505,13 @@ impl App {
                                                 format!("{} copy", s.meta.name),
                                             ));
                                         }
+                                        if ui.button("✏").on_hover_text("Rename").clicked() {
+                                            self.modal_err = None;
+                                            action = Some(Modal::Rename(
+                                                s.id.clone(),
+                                                s.meta.name.clone(),
+                                            ));
+                                        }
                                         if !active && ui.add(primary("⇄  Swap")).clicked() {
                                             action = Some(Modal::ConfirmLoad(s.id.clone()));
                                         }
@@ -408,6 +524,33 @@ impl App {
         if let Some(a) = action {
             self.modal = a;
         }
+    }
+
+    fn toast_overlay(&self, ctx: &egui::Context) {
+        let Some((msg, c, _)) = &self.toast else {
+            return;
+        };
+        egui::Area::new(egui::Id::unique("toast"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_HI)
+                    .stroke(Stroke::new(1.0, c.gamma_multiply(0.6)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .shadow(egui::Shadow {
+                        offset: [0, 2],
+                        blur: 12,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(320.0);
+                        ui.label(RichText::new(msg).color(*c).size(13.0));
+                    });
+            });
     }
 
     fn name_of(&self, id: &str) -> String {
@@ -428,6 +571,7 @@ impl App {
                 Some("Starts with an empty save folder. Your current progress is stored in your library first. Make sure the game is closed.".to_string()),
             ),
             Modal::Duplicate(id, _) => ("Duplicate save", Some(format!("Copy “{}” under a new name.", self.name_of(id)))),
+            Modal::Rename(id, _) => ("Rename save", Some(format!("Choose a new name for “{}”.", self.name_of(id)))),
             Modal::ConfirmLoad(id) => (
                 "Switch save",
                 Some(format!(
@@ -453,8 +597,10 @@ impl App {
                 if let Some(b) = &body {
                     ui.label(b);
                 }
-                if let Modal::Export(name) | Modal::NewSave(name) | Modal::Duplicate(_, name) =
-                    &mut modal
+                if let Modal::Export(name)
+                | Modal::NewSave(name)
+                | Modal::Duplicate(_, name)
+                | Modal::Rename(_, name) = &mut modal
                 {
                     ui.label(RichText::new("Name this save").color(MUTED));
                     let r = ui.add(
@@ -472,6 +618,7 @@ impl App {
                         Modal::Export(_) => "Export",
                         Modal::NewSave(_) => "Create",
                         Modal::Duplicate(..) => "Duplicate",
+                        Modal::Rename(..) => "Rename",
                         Modal::ConfirmLoad(_) => "Swap",
                         _ => "Delete",
                     };
@@ -519,6 +666,15 @@ impl App {
                     self.modal = Modal::Duplicate(id, name);
                 }
             }
+            Some(Modal::Rename(id, name)) => {
+                let (i, n) = (id.clone(), name.clone());
+                if !self.run(
+                    |s| s.rename(&i, &n),
+                    format!("Renamed to “{}”", name.trim()),
+                ) {
+                    self.modal = Modal::Rename(id, name);
+                }
+            }
             Some(Modal::ConfirmLoad(id)) => {
                 let n = self.name_of(&id);
                 self.run(
@@ -538,7 +694,7 @@ impl App {
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([760.0, 560.0])
+            .with_inner_size([760.0, 700.0])
             .with_min_inner_size([680.0, 400.0])
             .with_title("GTA VI Save Manager"),
         ..Default::default()

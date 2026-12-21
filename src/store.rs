@@ -26,8 +26,15 @@ struct State {
     active: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 struct Config {
+    #[serde(default)]
+    sources: Vec<PathBuf>,
+    /// Folder whose save always wins when syncing (if it has one).
+    #[serde(default)]
+    primary: Option<PathBuf>,
+    /// Legacy single-folder setting, migrated into `sources` on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     live_dir: Option<PathBuf>,
 }
 
@@ -50,7 +57,10 @@ pub enum SyncOutcome {
 }
 
 pub struct Store {
-    pub live_dir: Option<PathBuf>,
+    /// Every folder the game saves live in (one per launcher). Kept in sync with each other.
+    pub sources: Vec<PathBuf>,
+    /// Starred source: its save overrides the others instead of "newest wins".
+    pub primary: Option<PathBuf>,
     pub root: PathBuf,
 }
 
@@ -66,31 +76,153 @@ impl Store {
         let root = roaming.join("GtaSaveManager");
         fs::create_dir_all(root.join("slots")).map_err(e("creating library folder"))?;
         let cfg_path = root.join("config.json");
-        let live_dir = fs::read_to_string(&cfg_path)
+        let cfg = fs::read_to_string(&cfg_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Config>(&s).ok())
-            .and_then(|c| c.live_dir);
-        Ok(Self { live_dir, root })
+            .unwrap_or_default();
+        let primary = cfg.primary.filter(|p| cfg.sources.contains(p));
+        let mut sources = cfg.sources;
+        if let Some(d) = cfg.live_dir {
+            if !sources.contains(&d) {
+                sources.insert(0, d);
+            }
+        }
+        Ok(Self {
+            sources,
+            primary,
+            root,
+        })
     }
 
+    /// The source holding the save that wins: the starred one if it has a save,
+    /// otherwise the one with the newest file (empty/missing folders are ignored,
+    /// ties go to the earliest-listed source).
     fn live(&self) -> Result<&Path> {
-        self.live_dir
-            .as_deref()
+        if let Some(p) = self
+            .sources
+            .iter()
+            .find(|d| Some(*d) == self.primary.as_ref())
+            && latest_mtime(p).is_some()
+        {
+            return Ok(p);
+        }
+        let best = self
+            .sources
+            .iter()
+            .rev()
+            .filter(|d| d.is_dir())
+            .max_by_key(|d| latest_mtime(d))
+            .or(self.sources.first());
+        best.map(|p| p.as_path())
             .ok_or_else(|| "Choose your save folder first".to_string())
     }
 
-    /// Set the save source folder. Slots stay, but nothing is tracked until the next export/load.
-    pub fn set_live_dir(&mut self, dir: PathBuf) -> Result<()> {
+    fn save_config(&self) -> Result<()> {
+        let cfg = serde_json::to_string_pretty(&Config {
+            sources: self.sources.clone(),
+            primary: self.primary.clone(),
+            live_dir: None,
+        })
+        .unwrap();
+        fs::write(self.root.join("config.json"), cfg).map_err(e("saving settings"))
+    }
+
+    /// Add a save source. Slots and the active save are untouched; the new
+    /// folder is brought in line with the others on the next sync.
+    pub fn add_source(&mut self, dir: PathBuf) -> Result<()> {
         if !dir.is_dir() {
             return Err("That folder doesn't exist".into());
         }
-        let cfg = serde_json::to_string_pretty(&Config {
-            live_dir: Some(dir.clone()),
-        })
-        .unwrap();
-        fs::write(self.root.join("config.json"), cfg).map_err(e("saving settings"))?;
-        self.live_dir = Some(dir);
-        self.set_active(None)
+        if self.sources.contains(&dir) {
+            return Err("That folder is already in the list".into());
+        }
+        self.sources.push(dir);
+        self.save_config()
+    }
+
+    /// Star a source (or unstar it if it already is the primary).
+    pub fn toggle_primary(&mut self, idx: usize) -> Result<()> {
+        let Some(d) = self.sources.get(idx).cloned() else {
+            return Ok(());
+        };
+        self.primary = if self.primary.as_ref() == Some(&d) {
+            None
+        } else {
+            Some(d)
+        };
+        self.save_config()
+    }
+
+    /// Stop managing a source folder. Its files are left as they are.
+    pub fn remove_source(&mut self, idx: usize) -> Result<()> {
+        if idx < self.sources.len() {
+            let d = self.sources.remove(idx);
+            if self.primary.as_ref() == Some(&d) {
+                self.primary = None;
+            }
+            self.save_config()?;
+        }
+        Ok(())
+    }
+
+    /// Hashes of each source's contents (None = missing or empty).
+    fn source_hashes(&self) -> Vec<Option<String>> {
+        self.sources
+            .iter()
+            .map(|d| match hash_dir(d) {
+                Ok((h, _, n)) if n > 0 => Some(h),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// True when the sources don't all hold the same save.
+    pub fn sources_differ(&self) -> bool {
+        let h = self.source_hashes();
+        self.sources.len() > 1 && h.iter().any(|x| x != &h[0])
+    }
+
+    /// Mirror the freshest source into all the others. A source holding progress
+    /// that isn't in the library yet is backed up to an automatic slot first.
+    /// Returns how many sources were updated.
+    pub fn sync_sources(&self) -> Result<usize> {
+        if self.sources.len() < 2 {
+            return Ok(0);
+        }
+        let src = self.live()?.to_path_buf();
+        let Ok((src_hash, _, n)) = hash_dir(&src) else {
+            return Ok(0);
+        };
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut known: Vec<String> = self.list().into_iter().map(|s| s.meta.hash).collect();
+        let mut updated = 0;
+        for dir in &self.sources {
+            if *dir == src {
+                continue;
+            }
+            let (h, _, n) = hash_dir(dir).unwrap_or_default();
+            if n > 0 && h == src_hash {
+                continue;
+            }
+            if n > 0 && !known.contains(&h) {
+                let label = dir
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_else(|| dir.display().to_string());
+                let name = format!(
+                    "Auto backup {} ({label})",
+                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+                );
+                self.write_slot(dir, &unique_id(self, &slug(&name)), &name, None)?;
+                known.push(h);
+            }
+            clear_dir(dir).map_err(e("clearing source"))?;
+            copy_dir(&src, dir).map_err(e("syncing source"))?;
+            updated += 1;
+        }
+        Ok(updated)
     }
 
     fn slots_dir(&self) -> PathBuf {
@@ -151,7 +283,7 @@ impl Store {
 
     /// Runs on launch: if the live save drifted from the tracked slot, update the slot.
     pub fn sync_on_launch(&self) -> Result<SyncOutcome> {
-        if self.live_dir.is_none() {
+        if self.sources.is_empty() {
             return Ok(SyncOutcome::NoSource);
         }
         let Some(live) = self.live_hash()? else {
@@ -178,19 +310,24 @@ impl Store {
         if slot.meta.hash == live {
             Ok(SyncOutcome::InSync(slot.meta.name.clone()))
         } else {
-            self.write_slot(&active, &slot.meta.name, Some(slot.meta.created))?;
+            self.write_slot(
+                self.live()?,
+                &active,
+                &slot.meta.name,
+                Some(slot.meta.created),
+            )?;
             Ok(SyncOutcome::Synced(slot.meta.name.clone()))
         }
     }
 
-    /// Copies the live save into a slot directory and writes its metadata.
-    fn write_slot(&self, id: &str, name: &str, created: Option<i64>) -> Result<()> {
+    /// Copies a save folder into a slot directory and writes its metadata.
+    fn write_slot(&self, src: &Path, id: &str, name: &str, created: Option<i64>) -> Result<()> {
         let dir = self.slot_dir(id);
         fs::create_dir_all(&dir).map_err(e("creating slot"))?;
         let tmp = dir.join("data.new");
         let data = dir.join("data");
         let _ = fs::remove_dir_all(&tmp);
-        copy_dir(self.live()?, &tmp).map_err(e("copying save"))?;
+        copy_dir(src, &tmp).map_err(e("copying save"))?;
         let (hash, size, files) = hash_dir(&tmp).map_err(e("hashing copy"))?;
         let _ = fs::remove_dir_all(&data);
         fs::rename(&tmp, &data).map_err(e("finalising slot"))?;
@@ -231,7 +368,7 @@ impl Store {
         if self.live_hash()?.is_none() {
             return Err("No save found to export".into());
         }
-        self.write_slot(&id, name.trim(), None)?;
+        self.write_slot(self.live()?, &id, name.trim(), None)?;
         self.set_active(Some(id))
     }
 
@@ -240,8 +377,10 @@ impl Store {
     pub fn new_blank(&self, name: &str) -> Result<()> {
         let id = self.claim_id(name)?;
         self.flush_current()?;
-        clear_dir(self.live()?).map_err(e("clearing live save"))?;
-        self.write_slot(&id, name.trim(), None)?;
+        for dir in &self.sources {
+            clear_dir(dir).map_err(e("clearing live save"))?;
+        }
+        self.write_slot(self.live()?, &id, name.trim(), None)?;
         self.set_active(Some(id))
     }
 
@@ -265,13 +404,14 @@ impl Store {
 
     /// Make sure the live save's progress is stored in the library before it is replaced.
     fn flush_current(&self) -> Result<()> {
+        self.sync_sources()?;
         if let Some(live) = self.live_hash()? {
             let slots = self.list();
             match self.active() {
                 Some(a) if slots.iter().any(|s| s.id == a) => {
                     let s = slots.iter().find(|s| s.id == a).unwrap();
                     if s.meta.hash != live {
-                        self.write_slot(&a, &s.meta.name, Some(s.meta.created))?;
+                        self.write_slot(self.live()?, &a, &s.meta.name, Some(s.meta.created))?;
                     }
                 }
                 _ if slots.iter().any(|s| s.meta.hash == live) => {}
@@ -280,7 +420,7 @@ impl Store {
                         "Auto backup {}",
                         chrono::Local::now().format("%Y-%m-%d %H:%M")
                     );
-                    self.write_slot(&slug(&name), &name, None)?;
+                    self.write_slot(self.live()?, &slug(&name), &name, None)?;
                 }
             }
         }
@@ -298,10 +438,39 @@ impl Store {
             return Err("Slot data is missing".into());
         }
         self.flush_current()?;
-        let live_dir = self.live()?;
-        clear_dir(live_dir).map_err(e("clearing live save"))?;
-        copy_dir(&data, live_dir).map_err(e("restoring save"))?;
+        if self.sources.is_empty() {
+            return Err("Choose your save folder first".into());
+        }
+        for dir in &self.sources {
+            clear_dir(dir).map_err(e("clearing live save"))?;
+            copy_dir(&data, dir).map_err(e("restoring save"))?;
+        }
         self.set_active(Some(id.into()))
+    }
+
+    /// Rename a slot. Only the display name changes; the slot's id/folder stays put.
+    pub fn rename(&self, id: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Please enter a name".into());
+        }
+        if slug(name).is_empty() {
+            return Err("That name has no usable characters".into());
+        }
+        let mut meta = self.read_meta(id).ok_or("Slot not found")?;
+        let taken = self
+            .list()
+            .iter()
+            .any(|s| s.id != id && s.meta.name.to_lowercase() == name.to_lowercase());
+        if taken || (slug(name) != id && self.slot_dir(&slug(name)).exists()) {
+            return Err(format!("A save named \"{name}\" already exists"));
+        }
+        meta.name = name.into();
+        fs::write(
+            self.slot_dir(id).join("meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .map_err(e("writing slot metadata"))
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
@@ -326,6 +495,26 @@ fn slug(name: &str) -> String {
         })
         .collect();
     s.trim().trim_matches('.').to_lowercase()
+}
+
+fn unique_id(store: &Store, base: &str) -> String {
+    let mut id = base.to_string();
+    let mut n = 2;
+    while store.slot_dir(&id).exists() {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    id
+}
+
+/// Newest modification time of any file under `dir` (None if empty/unreadable).
+fn latest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut files = vec![];
+    walk(dir, &mut files).ok()?;
+    files
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok()?.modified().ok())
+        .max()
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -415,7 +604,8 @@ mod tests {
         let base = tmp("t");
         let live = base.join("live");
         let store = Store {
-            live_dir: Some(live.clone()),
+            sources: vec![live.clone()],
+            primary: None,
             root: base.join("lib"),
         };
         fs::create_dir_all(store.root.join("slots")).unwrap();
@@ -462,6 +652,66 @@ mod tests {
         assert_eq!(store.active().as_deref(), Some("fresh"));
         store.load("solo copy").unwrap();
         assert_eq!(fs::read(live.join("sub/a")).unwrap(), b"solo-progress");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn multiple_sources_sync() {
+        let base = tmp("multi");
+        let (a, b, c) = (base.join("a"), base.join("b"), base.join("c"));
+        for d in [&a, &b, &c] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let mut store = Store {
+            sources: vec![a.clone(), b.clone(), c.clone()],
+            primary: None,
+            root: base.join("lib"),
+        };
+        fs::create_dir_all(store.root.join("slots")).unwrap();
+
+        // Only one launcher has a save: it is mirrored to the others.
+        fs::write(a.join("s.sav"), b"v1").unwrap();
+        assert!(store.sources_differ());
+        assert_eq!(store.sync_sources().unwrap(), 2);
+        assert!(!store.sources_differ());
+        assert_eq!(fs::read(c.join("s.sav")).unwrap(), b"v1");
+        assert_eq!(store.sync_sources().unwrap(), 0);
+
+        // Progress in b (newer) wins; a's unsaved state is backed up first.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(b.join("s.sav"), b"v2").unwrap();
+        fs::write(a.join("extra.sav"), b"only-a").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(b.join("s.sav"), b"v3").unwrap();
+        assert_eq!(store.sync_sources().unwrap(), 2);
+        assert_eq!(fs::read(a.join("s.sav")).unwrap(), b"v3");
+        assert!(!a.join("extra.sav").exists());
+        assert!(
+            store
+                .list()
+                .iter()
+                .any(|s| s.meta.name.starts_with("Auto backup"))
+        );
+
+        // A starred source wins even when another one is newer.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(b.join("s.sav"), b"newer-b").unwrap();
+        store.primary = Some(a.clone());
+        assert_eq!(store.sync_sources().unwrap(), 1);
+        assert_eq!(fs::read(b.join("s.sav")).unwrap(), b"v3");
+        store.primary = None;
+
+        // Export/swap/new write to every source.
+        store.export("One").unwrap();
+        fs::write(a.join("s.sav"), b"other").unwrap();
+        store.export("Two").unwrap();
+        store.load("one").unwrap();
+        for d in [&a, &b, &c] {
+            assert_eq!(fs::read(d.join("s.sav")).unwrap(), b"v3");
+        }
+        store.new_blank("Fresh").unwrap();
+        assert!(store.live_hash().unwrap().is_none());
+        assert!(!store.sources_differ());
         let _ = fs::remove_dir_all(base);
     }
 }
